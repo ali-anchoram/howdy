@@ -59,6 +59,8 @@ pam_module_conf_data = configuration_data(paths_dict)
 pam_module_conf_data.set('compare_script_path', join_paths(pysourcesinstalldir, 'compare.py'))
 pam_module_conf_data.set('config_file_path', config_path)
 pam_module_conf_data.set('python_path', py.full_path())
+matcher_dir = get_option('prefix') / get_option('libexecdir') / 'howdy'
+pam_module_conf_data.set('native_matcher_path', matcher_dir / 'face-worker')
 subdir('pam')
 if get_option('install_pam_config')
     # pamdir is inherited from the pam subproject

@@ -269,13 +269,21 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
       std::clamp(config.GetInteger("core", "worker_timeout", 15), 1L, 120L);
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::seconds(timeout);
-  char *const args[] = {const_cast<char *>(PYTHON_EXECUTABLE_PATH),
-                        const_cast<char *>("-E"), const_cast<char *>("-s"),
-                        const_cast<char *>(COMPARE_PROCESS_PATH), username,
-                        nullptr};
+  const auto matcher = config.Get("core", "matcher", "native");
+  const bool legacy = matcher == "python";
+  if (!legacy && matcher != "native") {
+    pam_syslog(pamh, LOG_ERR, "Unknown face matcher configured");
+    return PAM_AUTHINFO_UNAVAIL;
+  }
+  const char *program = legacy ? PYTHON_EXECUTABLE_PATH : NATIVE_MATCHER_PATH;
+  char *const python_args[] = {const_cast<char *>(program),
+                               const_cast<char *>("-E"), const_cast<char *>("-s"),
+                               const_cast<char *>(COMPARE_PROCESS_PATH), username,
+                               nullptr};
+  char *const native_args[] = {const_cast<char *>(program), username, nullptr};
   pid_t child_pid;
 
-  // Send the output of the python subprocess to stderr, as stdout can be a
+  // Send worker output to stderr, as stdout can be a
   // protocol channel of the program using PAM (like polkit-agent-helper-1)
   posix_spawn_file_actions_t file_actions;
   int spawn_res = posix_spawn_file_actions_init(&file_actions);
@@ -292,30 +300,26 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
         &file_actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   }
 
-  // Only pass the variables needed to show the auth UI, as the python
-  // subprocess runs as root the rest of the environment can't be trusted
   std::vector<std::string> env_vars;
-  for (const char *name :
-       {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"}) {
-    const char *value = getenv_value(name);
-    if (value != nullptr) {
-      env_vars.emplace_back(std::string(name) + "=" + value);
-    }
-  }
-
-  // Pass the locale so gettext in the subprocess and the auth UI can translate
-  for (const char *name : {"LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"}) {
-    const char *value = getenv_value(name);
-    if (value != nullptr && is_safe_locale(value)) {
-      env_vars.emplace_back(std::string(name) + "=" + value);
-    }
-  }
-
-  // Build the null terminated array posix_spawnp expects
   std::vector<char *> envp;
-  envp.reserve(env_vars.size() + 1);
-  for (auto &env_var : env_vars) {
-    envp.push_back(env_var.data());
+  if (legacy) {
+    // The legacy GTK interface requires display and locale settings. The
+    // native worker runs with no inherited environment.
+    for (const char *name :
+         {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"}) {
+      if (const char *value = getenv_value(name)) {
+        env_vars.emplace_back(std::string(name) + "=" + value);
+      }
+    }
+    for (const char *name : {"LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"}) {
+      if (const char *value = getenv_value(name); value && is_safe_locale(value)) {
+        env_vars.emplace_back(std::string(name) + "=" + value);
+      }
+    }
+    envp.reserve(env_vars.size() + 1);
+    for (auto &var : env_vars) {
+      envp.push_back(var.data());
+    }
   }
   envp.push_back(nullptr);
 
@@ -328,8 +332,8 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
         spawn_res = posix_spawnattr_setpgroup(&attr, 0);
       }
       if (spawn_res == 0) {
-        spawn_res = posix_spawn(&child_pid, PYTHON_EXECUTABLE_PATH,
-                                &file_actions, &attr, args, envp.data());
+        spawn_res = posix_spawn(&child_pid, program, &file_actions, &attr,
+                                legacy ? python_args : native_args, envp.data());
       }
       posix_spawnattr_destroy(&attr);
     }
