@@ -33,3 +33,9 @@ shared_library(
 	install_tag: 'pam_module',
 	name_prefix: ''
 )
+
+matcher_process_test = executable('matcher-process-test',
+	'matcher_process_test.cc',
+	dependencies: threads,
+)
+test('matcher process', matcher_process_test, timeout: 10)

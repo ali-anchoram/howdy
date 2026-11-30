@@ -34,6 +34,7 @@
 #include <security/pam_modules.h>
 
 #include "enter_device.hh"
+#include "matcher_process.hh"
 #include "main.hh"
 #include "optional_task.hh"
 #include <paths.hh>
@@ -48,12 +49,9 @@ const auto MAX_RETRIES = 5;
  * Inspect the status code returned by the compare process
  * @param  pamh          The handle to interface directly with PAM
  * @param  status        The status code
- * @param  conv_function The PAM conversation function
  * @return               A PAM return code
  */
-auto howdy_error(pam_handle_t *pamh, int status,
-                 const std::function<int(int, const char *)> &conv_function)
-    -> int {
+auto howdy_error(pam_handle_t *pamh, int status) -> int {
   // If the process has exited
   if (WIFEXITED(status)) {
     // Get the status code returned
@@ -64,14 +62,12 @@ auto howdy_error(pam_handle_t *pamh, int status,
       pam_syslog(pamh, LOG_NOTICE, "Failure, no face model known");
       break;
     case CompareError::TIMEOUT_REACHED:
-      conv_function(PAM_ERROR_MSG, S("Failure, timeout reached"));
       pam_syslog(pamh, LOG_ERR, "Failure, timeout reached");
       break;
     case CompareError::ABORT:
       pam_syslog(pamh, LOG_ERR, "Failure, general abort");
       break;
     case CompareError::TOO_DARK:
-      conv_function(PAM_ERROR_MSG, S("Face detection image too dark"));
       pam_syslog(pamh, LOG_ERR, "Failure, image too dark");
       break;
     case CompareError::INVALID_DEVICE:
@@ -79,9 +75,6 @@ auto howdy_error(pam_handle_t *pamh, int status,
                  "Failure, not possible to open camera at configured path");
       break;
     default:
-      conv_function(
-          PAM_ERROR_MSG,
-          (std::string(S("Unknown error: ")) + std::to_string(status)).c_str());
       pam_syslog(pamh, LOG_ERR, "Failure, unknown error %d", status);
     }
   } else if (WIFSIGNALED(status)) {
@@ -92,9 +85,7 @@ auto howdy_error(pam_handle_t *pamh, int status,
                strsignal(status), status);
   }
 
-  // As this function is only called for error status codes, signal an error to
-  // PAM
-  return PAM_AUTH_ERR;
+  return PAM_AUTHINFO_UNAVAIL;
 }
 
 /**
@@ -111,8 +102,8 @@ auto howdy_status(pam_handle_t *pamh, char *username, int status,
                   const INIReader &config,
                   const std::function<int(int, const char *)> &conv_function)
     -> int {
-  if (status != EXIT_SUCCESS) {
-    return howdy_error(pamh, status, conv_function);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS) {
+    return howdy_error(pamh, status);
   }
 
   if (!config.GetBoolean("core", "no_confirmation", true)) {
@@ -237,7 +228,7 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
   }
 
   Workaround workaround =
-      get_workaround(config.GetString("core", "workaround", "input"));
+      get_workaround(config.GetString("core", "workaround", "off"));
 
   // Will contain PAM conversation structure
   struct pam_conv *conv = nullptr;
@@ -274,22 +265,31 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
     }
   }
 
-  const char *const args[] = {PYTHON_EXECUTABLE_PATH, // NOLINT
-                              COMPARE_PROCESS_PATH, username, nullptr};
+  const auto timeout =
+      std::clamp(config.GetInteger("core", "worker_timeout", 15), 1L, 120L);
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(timeout);
+  char *const args[] = {const_cast<char *>(PYTHON_EXECUTABLE_PATH),
+                        const_cast<char *>("-E"), const_cast<char *>("-s"),
+                        const_cast<char *>(COMPARE_PROCESS_PATH), username,
+                        nullptr};
   pid_t child_pid;
 
   // Send the output of the python subprocess to stderr, as stdout can be a
   // protocol channel of the program using PAM (like polkit-agent-helper-1)
   posix_spawn_file_actions_t file_actions;
-  posix_spawn_file_actions_init(&file_actions);
-
+  int spawn_res = posix_spawn_file_actions_init(&file_actions);
+  if (spawn_res != 0) {
+    pam_syslog(pamh, LOG_ERR, "Can't initialize matcher file actions: %s",
+               strerror(spawn_res));
+    return PAM_AUTHINFO_UNAVAIL;
+  }
   if (fcntl(STDERR_FILENO, F_GETFD) != -1) {
-    posix_spawn_file_actions_adddup2(&file_actions, STDERR_FILENO,
-                                     STDOUT_FILENO);
+    spawn_res = posix_spawn_file_actions_adddup2(&file_actions, STDERR_FILENO,
+                                                  STDOUT_FILENO);
   } else {
-    // Discard the output if the program using PAM has closed stderr
-    posix_spawn_file_actions_addopen(&file_actions, STDOUT_FILENO, "/dev/null",
-                                     O_WRONLY, 0);
+    spawn_res = posix_spawn_file_actions_addopen(
+        &file_actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
   }
 
   // Only pass the variables needed to show the auth UI, as the python
@@ -319,17 +319,28 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
   }
   envp.push_back(nullptr);
 
-  // Start the python subprocess
-  int spawn_res =
-      posix_spawnp(&child_pid, PYTHON_EXECUTABLE_PATH, &file_actions, nullptr,
-                   const_cast<char *const *>(args), envp.data());
+  if (spawn_res == 0) {
+    posix_spawnattr_t attr;
+    spawn_res = posix_spawnattr_init(&attr);
+    if (spawn_res == 0) {
+      spawn_res = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+      if (spawn_res == 0) {
+        spawn_res = posix_spawnattr_setpgroup(&attr, 0);
+      }
+      if (spawn_res == 0) {
+        spawn_res = posix_spawn(&child_pid, PYTHON_EXECUTABLE_PATH,
+                                &file_actions, &attr, args, envp.data());
+      }
+      posix_spawnattr_destroy(&attr);
+    }
+  }
   posix_spawn_file_actions_destroy(&file_actions);
 
-  // posix_spawnp returns the error code instead of setting errno
+  // The spawn API returns the error code instead of setting errno.
   if (spawn_res != 0) {
     pam_syslog(pamh, LOG_ERR, "Can't spawn the howdy process: %s (%d)",
                strerror(spawn_res), spawn_res);
-    return PAM_SYSTEM_ERR;
+    return PAM_AUTHINFO_UNAVAIL;
   }
 
   // NOTE: We should replace mutex and condition_variable by atomic wait, but
@@ -338,11 +349,9 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
   std::condition_variable convar;
   ConfirmationType confirmation_type(ConfirmationType::Unset);
 
-  // This task wait for the status of the python subprocess (we don't want a
-  // zombie process)
-  optional_task<int> child_task([&]() -> int {
-    int status;
-    waitpid(child_pid, &status, 0);
+  std::atomic<bool> cancel_matcher{false};
+  optional_task<std::optional<int>> child_task([&] {
+    auto status = wait_for_matcher(child_pid, deadline, cancel_matcher);
     {
       std::unique_lock<std::mutex> lock(mutx);
       if (confirmation_type == ConfirmationType::Unset) {
@@ -390,8 +399,7 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
 
   // The password has been entered or an error has occurred
   if (confirmation_type == ConfirmationType::Pam) {
-    // We kill the child because we don't need its result
-    kill(child_pid, SIGTERM);
+    cancel_matcher = true;
     child_task.stop(false);
 
     // We just wait for the thread to stop since it's this one which sent us the
@@ -412,13 +420,16 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
   // The compare process has finished its execution
   child_task.stop(false);
 
-  // Get python process status code
-  int status = child_task.get();
+  const auto status = child_task.get();
+  if (!status) {
+    pam_syslog(pamh, LOG_WARNING,
+               "Face matcher deadline exceeded or exit status unavailable");
+  }
+  const bool matched =
+      status && WIFEXITED(*status) && WEXITSTATUS(*status) == EXIT_SUCCESS;
 
-  // If python process ran into a timeout
-  // Do not send enter presses or terminate the PAM function, as the user might
-  // still be typing their password
-  if (WIFEXITED(status) && WEXITSTATUS(status) != EXIT_SUCCESS && ask_pass) {
+  // A failed or unavailable matcher must not interrupt a password prompt.
+  if (!matched && ask_pass) {
     // Wait for the password to be typed
     pass_task.stop(false);
 
@@ -426,11 +437,15 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
     std::tie(pam_res, password) = pass_task.get();
 
     if (pam_res != PAM_SUCCESS) {
-      return howdy_status(pamh, username, status, config, conv_function);
+      return pam_res;
     }
 
     // The password has been entered, we are passing it to PAM stack
     return PAM_IGNORE;
+  }
+  if (!matched || !ask_pass) {
+    return status ? howdy_status(pamh, username, *status, config, conv_function)
+                  : PAM_AUTHINFO_UNAVAIL;
   }
 
   // We want to stop the password prompt, either by canceling the thread when
@@ -483,7 +498,7 @@ auto identify(pam_handle_t *pamh, int flags, int argc, const char **argv,
     pass_task.stop(false);
   }
 
-  return howdy_status(pamh, username, status, config, conv_function);
+  return howdy_status(pamh, username, *status, config, conv_function);
 }
 
 // Called by PAM when a user needs to be authenticated, for example by running
